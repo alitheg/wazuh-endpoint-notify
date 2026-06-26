@@ -1,0 +1,105 @@
+#!/bin/bash
+# wazuh-endpoint-notify :: secstatus
+#
+# Show this endpoint's Wazuh security status and recent alerts — a local
+# "protection console" you can run on the machine itself.
+#
+# Usage: secstatus [-n N] [-a] [--no-color]
+#   -n N        show N most recent alerts (default from config)
+#   -a          show all alerts in the log (overrides -n)
+#   --no-color  plain output
+
+set -u
+
+CONF="${WEN_CONF:-/etc/wazuh-endpoint-notify.conf}"
+ALERT_LOG=/var/log/wazuh-notify/alerts.log
+SECSTATUS_RECENT=15
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+RECENT="$SECSTATUS_RECENT"; SHOW_ALL=0; USE_COLOR=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) RECENT="${2:-15}"; shift 2 ;;
+    -a) SHOW_ALL=1; shift ;;
+    --no-color) USE_COLOR=0; shift ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) shift ;;
+  esac
+done
+[ -t 1 ] || USE_COLOR=0
+
+if [ "$USE_COLOR" = 1 ]; then
+  R=$'\e[31m'; Y=$'\e[33m'; G=$'\e[32m'; DIM=$'\e[2m'; BOLD=$'\e[1m'; N=$'\e[0m'
+else R=; Y=; G=; DIM=; BOLD=; N=; fi
+
+OSSEC=/var/ossec
+CONTROL="$OSSEC/bin/wazuh-control"
+ok()   { printf '  %-12s %s%s%s\n' "$1" "$G" "$2" "$N"; }
+warn() { printf '  %-12s %s%s%s\n' "$1" "$Y" "$2" "$N"; }
+bad()  { printf '  %-12s %s%s%s\n' "$1" "$R" "$2" "$N"; }
+
+printf '%sWazuh endpoint status — %s%s\n\n' "$BOLD" "$(hostname)" "$N"
+
+# --- Agent ---
+if [ -x "$CONTROL" ]; then
+  if "$CONTROL" status 2>/dev/null | grep -q "wazuh-agentd is running"; then
+    STATE=$(sed -n "s/^status='\(.*\)'/\1/p" "$OSSEC/var/run/wazuh-agentd.state" 2>/dev/null)
+    KEEP=$(sed -n "s/^last_keepalive='\(.*\)'/\1/p" "$OSSEC/var/run/wazuh-agentd.state" 2>/dev/null)
+    case "$STATE" in
+      connected) ok "Agent" "connected${KEEP:+   (last check-in: $KEEP)}" ;;
+      "")        warn "Agent" "running" ;;
+      *)         warn "Agent" "running (${STATE})" ;;
+    esac
+  else
+    bad "Agent" "not running"
+  fi
+else
+  bad "Agent" "wazuh not found at $OSSEC"
+fi
+
+# --- Protection modules (best-effort, from the agent config) ---
+CONF_XML="$OSSEC/etc/ossec.conf"
+mod() {  # name  test-cmd
+  if eval "$2" 2>/dev/null; then ok "$1" "on"; else warn "$1" "off"; fi
+}
+if [ -r "$CONF_XML" ]; then
+  mod "FIM"        "awk '/<syscheck>/,/<\/syscheck>/' '$CONF_XML' | grep -q '<disabled>no</disabled>'"
+  mod "Rootcheck"  "awk '/<rootcheck>/,/<\/rootcheck>/' '$CONF_XML' | grep -q '<disabled>no</disabled>'"
+  mod "SCA"        "awk '/<sca>/,/<\/sca>/' '$CONF_XML' | grep -q '<enabled>yes</enabled>'"
+  mod "Inventory"  "awk '/<wodle name=\"syscollector\">/,/<\/wodle>/' '$CONF_XML' | grep -q '<disabled>no</disabled>'"
+fi
+
+# --- Quarantine ---
+QDIR=/var/ossec/quarantine
+if [ -d "$QDIR" ]; then
+  QN=$(find "$QDIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+  [ "$QN" -gt 0 ] && warn "Quarantine" "$QN file(s) — $QDIR" || ok "Quarantine" "0 files"
+fi
+
+# --- Alerts ---
+echo
+if [ ! -s "$ALERT_LOG" ]; then
+  printf '%sNo alerts recorded yet (%s).%s\n' "$DIM" "$ALERT_LOG" "$N"
+  exit 0
+fi
+
+TOTAL=$(wc -l < "$ALERT_LOG" | tr -d ' ')
+# severity summary
+CRIT=$(grep -c '\[L1[2-9]\]' "$ALERT_LOG" 2>/dev/null || echo 0)
+HIGH=$(grep -c '\[L1[01]\]'  "$ALERT_LOG" 2>/dev/null || echo 0)
+MED=$(grep -cE '\[L[7-9]\]'  "$ALERT_LOG" 2>/dev/null || echo 0)
+printf '%sAlerts:%s %s total   %scritical %s%s  %shigh %s%s  %smedium %s%s\n\n' \
+  "$BOLD" "$N" "$TOTAL" "$R" "$CRIT" "$N" "$Y" "$HIGH" "$N" "$DIM" "$MED" "$N"
+
+if [ "$SHOW_ALL" = 1 ]; then SRC=$(cat "$ALERT_LOG"); else SRC=$(tail -n "$RECENT" "$ALERT_LOG"); fi
+printf '%s' "$SRC" | while IFS= read -r line; do
+  case "$line" in
+    *\[L1[2-9]\]*) printf '%s%s%s\n' "$R" "$line" "$N" ;;
+    *\[L1[01]\]*)  printf '%s%s%s\n' "$Y" "$line" "$N" ;;
+    *)             printf '%s\n' "$line" ;;
+  esac
+done
+
+printf '\n%sShowing %s of %s — full log: %s%s\n' "$DIM" \
+  "$([ "$SHOW_ALL" = 1 ] && echo "$TOTAL" || echo "$RECENT")" "$TOTAL" "$ALERT_LOG" "$N"

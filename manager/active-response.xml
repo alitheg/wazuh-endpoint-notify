@@ -1,0 +1,27 @@
+<!--
+  wazuh-endpoint-notify :: manager configuration
+
+  Add these blocks to the Wazuh MANAGER's /var/ossec/etc/ossec.conf, inside
+  <ossec_config>, then restart the manager:  systemctl restart wazuh-manager
+
+  One <active-response> covers every agent that has the local-alert script
+  installed. location="local" runs it on the endpoint that generated the alert.
+  <level> is the manager-side trigger floor; fine-tune per endpoint via
+  LOG_LEVEL / NOTIFY_LEVEL in /etc/wazuh-endpoint-notify.conf on each agent.
+
+  The block below is for LINUX agents (executable local-alert.sh). Windows agents
+  run a different executable (local-alert.cmd wrapping PowerShell), so they need
+  their own <command>/<active-response> pair — see windows/ for that config.
+-->
+
+<command>
+  <name>local-alert</name>
+  <executable>local-alert.sh</executable>
+  <timeout_allowed>no</timeout_allowed>
+</command>
+
+<active-response>
+  <command>local-alert</command>
+  <location>local</location>
+  <level>7</level>
+</active-response>
